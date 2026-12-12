@@ -515,6 +515,10 @@ int fec_decode_manager_t::input(char *s, int len) {
         mylog(log_warn, "data_num+redundant_num>=max_fec_packet_num\n");
         return -1;
     }
+    if (data_num != 0 && inner_index >= data_num + redundant_num) {
+        mylog(log_warn, "inner_index>=data_num+redundant_num    %d %d %d\n", inner_index, data_num, redundant_num);
+        return -1;
+    }
     if (!anti_replay.is_valid(seq)) {
         mylog(log_trace, "!anti_replay.is_valid(seq) ,seq =%u\n", seq);
         return 0;
@@ -524,6 +528,12 @@ int fec_decode_manager_t::input(char *s, int len) {
         if (mp[seq].data_num > 0 && inner_index >= mp[seq].data_num)
             rx_counters.par_waste++;  // parity for an already-completed group
         mylog(log_debug, "fec already done, ignore, seq=%u\n", seq);
+        return -1;
+    }
+
+    // a type 1 data shard does not carry the group size; check it against the size an earlier parity shard gave
+    if (mp[seq].data_num != -1 && inner_index >= mp[seq].data_num + mp[seq].redundant_num) {
+        mylog(log_warn, "inner_index out of range for its group, seq=%u index=%d\n", seq, inner_index);
         return -1;
     }
 
@@ -548,6 +558,10 @@ int fec_decode_manager_t::input(char *s, int len) {
             mp[seq].data_num = data_num;
             mp[seq].redundant_num = redundant_num;
             mp[seq].len = len;
+            // the size is known from here on: drop shards that came before it and do not fit,
+            // so that rs_decode2() gets only indexes of this group
+            map<int, int> &known_mp = mp[seq].group_mp;
+            known_mp.erase(known_mp.lower_bound(data_num + redundant_num), known_mp.end());
         } else {
             if (mp[seq].data_num != data_num || mp[seq].redundant_num != redundant_num || mp[seq].len != len) {
                 mylog(log_warn, "unexpected mp[seq].data_num!=data_num||mp[seq].redundant_num!=redundant_num||mp[seq].len!=len\n");
