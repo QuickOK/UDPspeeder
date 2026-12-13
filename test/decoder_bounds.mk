@@ -13,4 +13,4 @@ run: git_version.h
 
 # main.cpp includes this generated header; the main makefile's git_version target writes it too
 git_version.h:
-	echo "const char *gitversion = \"$$(git rev-parse HEAD 2>/dev/null || echo unknown)\";" > $@
+	echo "const char *gitversion = \"$$(git rev-parse --verify -q HEAD 2>/dev/null || echo unknown)\";" > $@
