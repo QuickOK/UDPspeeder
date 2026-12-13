@@ -269,8 +269,8 @@ static void fifo_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) {
 
     int fifo_fd = watcher->fd;
 
-    char buf[buf_len];
-    int len = read(fifo_fd, buf, sizeof(buf));
+    char buf[rs_str_len];  // no longer than the buffers handle_command() copies to
+    int len = read(fifo_fd, buf, sizeof(buf) - 1);
     if (len < 0) {
         mylog(log_warn, "fifo read failed len=%d,errno=%s\n", len, get_sock_error());
         return;

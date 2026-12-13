@@ -1,11 +1,13 @@
-// Feeds fec_decode_manager_t crafted shards: each case runs in a child process, so an abort fails that case only.
+// Feeds the receive path crafted packets and shards: each case runs in a child process, so an abort fails that case only.
 // Build and run: make -f test/decoder_bounds.mk
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <random>
 
+#include "../delay_manager.h"
 #include "../fec_manager.h"
+#include "../packet.h"
 
 static std::string shard(u32_t seq, int type, int x, int y, int idx, const std::string &body) {
     char h[8];
@@ -145,6 +147,79 @@ static void random_shards_never_abort() {
     }
 }
 
+// the largest blob entry a tunnel sends is max_data_len + 4 bytes of conv; parity must also recover it
+static void largest_tunnel_packet_decodes_in_mode0() {
+    decoder d;
+    std::string p(max_data_len + 4, 'q');
+    for (size_t i = 0; i < p.size(); i++) p[i] = (char)(i * 7 + i / 251);
+    auto g = mode0_group(11, 8, 4, p);
+    for (int i = 4; i < 12; i++) CHECK(d.put(g[i]) == 0);
+    CHECK(d.out.size() == 1 && d.out[0] == p);
+}
+static void blob_entry_one_over_the_limit_is_refused() {
+    decoder d;
+    for (auto &s : mode0_group(12, 8, 4, std::string(max_data_len + 5, 'q'))) d.put(s);
+    CHECK(d.out.empty());
+}
+// a count with the top bit set must not be taken as a decoded group (it would also wreck pkt_ok)
+static void negative_blob_count_is_refused() {
+    decoder d;
+    std::string b(40, 0);
+    write_u32(&b[0], 0x80000000u);
+    d.put(shard(13, 0, 1, 0, 0, b));
+    CHECK(d.out.empty());
+    CHECK(d.m.get_rx_counters().pkt_ok == 0 && d.m.get_rx_counters().grp_ok == 0);
+}
+// legitimate early data shards must survive the moment a parity shard gives the group size
+static void mode1_early_data_is_kept_when_the_group_size_arrives() {
+    decoder d;
+    auto g = mode1_group(14, {"one", "two!!", "three"}, 2);
+    CHECK(d.put(g[0]) == 0);
+    CHECK(d.put(g[2]) == 0);
+    CHECK(d.put(g[4]) == 0);  // last parity index; data shard 1 is recovered from it
+    CHECK(d.out.size() == 3 && d.out[2] == "two!!");
+    auto &c = d.m.get_rx_counters();
+    CHECK(c.pkt_ok == 2 && c.pkt_rec == 1 && c.grp_rec == 1 && c.grp_fail == 0);
+}
+static void delay_manager_refuses_bad_lengths() {
+    int fd[2];
+    CHECK(pipe(fd) == 0);
+    delay_manager_t dm;
+    dest_t dest;
+    dest.type = type_write_fd;
+    dest.inner.fd = fd[1];
+    std::vector<char> b(buf_len + 200, 'x');
+    CHECK(dm.add(0, dest, b.data(), -1) == -1);
+    CHECK(dm.add(0, dest, b.data(), buf_len - 99) == -1);
+    CHECK(dm.add(0, dest, b.data(), buf_len - 100) == 0);
+    CHECK(read(fd[0], b.data(), b.size()) == buf_len - 100);
+}
+// de_cook() sees every datagram before the checksum does; the buffer is exactly as long as the packet
+static void any_iv_length_stays_inside_the_packet() {
+    for (int size : {1, 2, 5, 33, 1500, max_data_len}) {
+        for (int iv = 0; iv < 256; iv++) {
+            std::vector<char> b(size, 'x');
+            b[size - 1] = (char)iv;
+            int len = size;
+            int rc = de_cook(b.data(), len);
+            // an empty packet can pass the checksum by chance, so a 0 here is not an error in itself
+            CHECK(rc == -1 || (rc == 0 && iv != 0 && len >= 0 && len < size));
+        }
+    }
+}
+static void cooked_packets_come_back_unchanged() {
+    for (int n = 0; n < 1200; n++) {  // enough for every padding length the encoder picks
+        int size = (int[]){0, 1, 2, 40, 1250, max_data_len - 100}[n % 6];
+        std::vector<char> b(buf_len, 0);
+        for (int i = 0; i < size; i++) b[i] = (char)(i * 13);
+        std::vector<char> want(b.begin(), b.begin() + size);
+        int len = size;
+        CHECK(do_cook(b.data(), len) == 0);
+        CHECK(de_cook(b.data(), len) == 0);
+        CHECK(len == size && std::equal(want.begin(), want.end(), b.begin()));
+    }
+}
+
 int main() {
     log_level = log_never;
     struct {
@@ -155,7 +230,10 @@ int main() {
         C(mode0_out_of_range_index_is_refused), C(mode0_group_survives_a_stray_index),
         C(mode1_parity_with_out_of_range_index_is_refused), C(mode1_stray_data_index_before_the_group_is_known),
         C(mode1_stray_data_index_after_the_group_is_known), C(oversized_blob_length_is_refused),
-        C(random_shards_never_abort)};
+        C(largest_tunnel_packet_decodes_in_mode0), C(blob_entry_one_over_the_limit_is_refused),
+        C(negative_blob_count_is_refused), C(mode1_early_data_is_kept_when_the_group_size_arrives),
+        C(delay_manager_refuses_bad_lengths), C(any_iv_length_stays_inside_the_packet),
+        C(cooked_packets_come_back_unchanged), C(random_shards_never_abort)};
     int bad = 0;
     for (auto &c : cases) {
         fflush(stdout);
@@ -166,8 +244,11 @@ int main() {
             _exit(0);
         }
         int st = 0;
-        waitpid(p, &st, 0);
-        bool ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        pid_t w = -1;
+        if (p > 0)
+            while ((w = waitpid(p, &st, 0)) < 0 && errno == EINTR) {
+            }
+        bool ok = p > 0 && w == p && WIFEXITED(st) && WEXITSTATUS(st) == 0;
         bad += !ok;
         printf("%s %s%s\n", ok ? "PASS" : "FAIL", c.name, WIFSIGNALED(st) ? " (killed by a signal)" : "");
     }

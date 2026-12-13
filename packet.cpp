@@ -95,7 +95,7 @@ int de_obscure(char *data, int &len) {
     if (len < 1) return -1;
     int iv_len = int((uint8_t)data[len - 1]);
 
-    if (len < 1 + iv_len) return -1;
+    if (iv_len < 1 || len < 1 + iv_len) return -1;  // with iv_len 0, j below would never wrap
 
     len = len - 1 - iv_len;
     for (int i = 0, j = 0; i < len; i++, j++) {
