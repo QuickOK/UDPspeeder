@@ -4,6 +4,7 @@
 Over-long commands must not crash it, the longest valid fec list (253 entries) must apply whole,
 and a normal command must still work afterwards. test/decoder_bounds.mk builds BIN and runs this.
 """
+import errno
 import os
 import subprocess
 import sys
@@ -15,20 +16,33 @@ COMMANDS = [b"fec " + b"1" * 3790, b"fec " + b"1:1," * 1200, b"x" * 3800, b"fec 
             b"fec " + b"1:1," * 661 + b"1", ("fec " + LONGEST + "\n").encode(), b"fec 8:2\n"]
 
 
+def open_writer(fifo, p, deadline=10.0):
+    """Open the fifo for writing once the process has opened it for reading; None if it exited."""
+    end = time.monotonic() + deadline
+    while True:
+        try:
+            return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO or p.poll() is not None or time.monotonic() > end:
+                if p.poll() is not None:
+                    return None
+                raise
+            time.sleep(0.05)
+
+
 def run(binary, role):
     with tempfile.TemporaryDirectory() as d:
         fifo = os.path.join(d, "fifo")
         os.mkfifo(fifo)
         with open(os.path.join(d, "log"), "wb") as log:
-            p = subprocess.Popen([binary, "-s" if role == "server" else "-c", "-l", "127.0.0.1:0", "-r", "127.0.0.1:9",
+            p = subprocess.Popen([os.path.abspath(binary), "-s" if role == "server" else "-c", "-l", "127.0.0.1:0", "-r", "127.0.0.1:9",
                                   "-f", "8:4", "-k", "test", "--fifo", fifo], stdout=log, stderr=log,
                                  env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
             try:
-                time.sleep(1)
                 for c in COMMANDS:
-                    if p.poll() is not None:
+                    fd = open_writer(fifo, p)
+                    if fd is None:
                         break  # it died: nothing reads the fifo any more
-                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                     os.write(fd, c)
                     os.close(fd)
                     time.sleep(0.4)
