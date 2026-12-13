@@ -46,7 +46,7 @@ void data_from_local_or_fec_timeout(conn_info_t &conn_info, int is_time_out) {
         socklen_t udp_new_addr_len = sizeof(address_t::storage_t);
         if ((data_len = recvfrom(local_listen_fd, data, max_data_len + 1, 0,
                                  (struct sockaddr *)&udp_new_addr_in, &udp_new_addr_len)) == -1) {
-            mylog(log_debug, "recv_from error,this shouldnt happen,err=%s,but we can try to continue\n", get_sock_error());
+            mylog(log_debug, "recv_from error,this shouldn't happen,err=%s,but we can try to continue\n", get_sock_error());
             return;
         };
 
@@ -178,8 +178,8 @@ static void fifo_cb(struct ev_loop *loop, struct ev_io *watcher, int revents) {
     assert(!(revents & EV_ERROR));
     int fifo_fd = watcher->fd;
 
-    char buf[buf_len];
-    int len = read(fifo_fd, buf, sizeof(buf));
+    char buf[rs_str_len];  // no longer than the buffers handle_command() copies to
+    int len = read(fifo_fd, buf, sizeof(buf) - 1);
     if (len < 0) {
         mylog(log_warn, "fifo read failed len=%d,errno=%s\n", len, get_sock_error());
         return;
